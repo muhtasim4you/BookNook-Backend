@@ -4,6 +4,7 @@ import "dotenv/config";
 import { betterAuth } from "better-auth";
 import { mongodbAdapter } from "@better-auth/mongo-adapter";
 import { MongoClient } from "mongodb";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 import { HttpError, normalizeBook, parseObjectId } from "./validation.js";
 
 const mongoUri = process.env.MONGODB_URI || process.env.DATABASE_URI;
@@ -35,7 +36,24 @@ const corsOptions = {
 
 const books = () => client.db("book-nook").collection("books");
 const borrows = () => client.db("book-nook").collection("borrows");
-let auth;
+
+// Created synchronously so it already exists when a serverless (Vercel) request
+// arrives before the connection below has finished.
+const auth = betterAuth({
+    database: mongodbAdapter(client.db("book-nook"), { client }),
+    secret: process.env.BETTER_AUTH_SECRET,
+    emailAndPassword: { enabled: true },
+    trustedOrigins: [...allowedOrigins],
+});
+
+// The frontend and this API run on different domains in production, so the
+// session cookie never reaches the API. The frontend sends a Bearer JWT signed
+// by its Better Auth JWT plugin instead; it is checked against the frontend's JWKS.
+const jwks = createRemoteJWKSet(
+    new URL(process.env.AUTH_JWKS_URL || "https://book-nook-hazel.vercel.app/api/auth/jwks"),
+);
+const jwtIssuer = process.env.AUTH_JWT_ISSUER || "BookNook";
+const jwtAudience = process.env.AUTH_JWT_AUDIENCE || "BookNook API";
 
 app.use(cors(corsOptions));
 app.use(express.json({ limit: "1mb" }));
@@ -44,8 +62,17 @@ app.get("/", (req, res) => {
     res.send("Welcome to BookNook!");
 });
 
-app.get("/books", async (req, res) => {
+app.get("/books", async (req, res, next) => {
+    if (req.query.mine === "true") {
+        return requireAuth(req, res, next);
+    }
     const result = await books().find().sort({ createdAt: -1 }).toArray();
+    res.json({ books: result });
+}, async (req, res) => {
+    const result = await books()
+        .find({ userEmail: req.user.email.toLowerCase() })
+        .sort({ createdAt: -1 })
+        .toArray();
     res.json({ books: result });
 });
 
@@ -210,13 +237,38 @@ app.use((error, req, res, next) => {
     return res.status(500).json({ message: "An unexpected server error occurred." });
 });
 
+async function userFromBearerToken(req) {
+    const header = req.headers.authorization || "";
+    const [scheme, token] = header.split(" ");
+    if (scheme?.toLowerCase() !== "bearer" || !token) {
+        return null;
+    }
+    try {
+        const { payload } = await jwtVerify(token, jwks, {
+            issuer: jwtIssuer,
+            audience: jwtAudience,
+        });
+        if (typeof payload.email !== "string" || !payload.email) {
+            return null;
+        }
+        return { id: payload.sub, email: payload.email, name: payload.name || "" };
+    } catch {
+        return null;
+    }
+}
+
 async function requireAuth(req, res, next) {
     try {
-        const session = await auth.api.getSession({ headers: req.headers });
-        if (!session?.user?.email) {
+        let user = await userFromBearerToken(req);
+        if (!user) {
+            // Same-site fallback (e.g. localhost:3000 -> localhost:5000 share cookies).
+            const session = await auth.api.getSession({ headers: req.headers });
+            user = session?.user;
+        }
+        if (!user?.email) {
             throw new HttpError(401, "Please sign in to use this feature.");
         }
-        req.user = session.user;
+        req.user = user;
         next();
     } catch (error) {
         next(error);
@@ -225,13 +277,6 @@ async function requireAuth(req, res, next) {
 
 async function start() {
     await client.connect();
-    const db = client.db("book-nook");
-    auth = betterAuth({
-        database: mongodbAdapter(db, { client }),
-        secret: process.env.BETTER_AUTH_SECRET,
-        emailAndPassword: { enabled: true },
-        trustedOrigins: [...allowedOrigins],
-    });
     app.listen(port, () => {
         console.log(`BookNook API listening on port ${port}`);
     });
