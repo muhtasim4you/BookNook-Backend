@@ -242,3 +242,5 @@ start().catch(async (error) => {
     await client.close();
     process.exitCode = 1;
 });
+
+export default app;
